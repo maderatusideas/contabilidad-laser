@@ -593,6 +593,36 @@ def a_numero(valor):
         return 0.0
 
 
+def _normalizar(texto):
+    return " ".join(str(texto or "").lower().replace(".", " ").replace(",", " ").split())
+
+
+def gasto_ya_registrado(hoja, proveedor, num_factura, total, fecha_txt):
+    """Devuelve la fila (lista) si el gasto ya está en GASTOS, o None.
+
+    Mismo proveedor y mismo total y, además, mismo n.º de factura
+    (si se ha indicado) o, si no lo hay, misma fecha.
+    """
+    try:
+        filas = hoja.get_all_values()[1:]
+    except Exception:
+        return None
+    prov = _normalizar(proveedor)
+    num = str(num_factura or "").strip().lower()
+    for fila in filas:
+        fila = (fila + [""] * 8)[:8]
+        if _normalizar(fila[2]) != prov:
+            continue
+        if abs(num_hoja(fila[6]) - round(total, 2)) > 0.01:
+            continue
+        if num:
+            if f"(fra. {num})" in fila[3].lower():
+                return fila
+        elif fila[0].strip() == fecha_txt:
+            return fila
+    return None
+
+
 # ============================================================
 # HOJA DE INSUMOS: referencia de precios y alta de materiales
 # ============================================================
@@ -1432,12 +1462,61 @@ else:
         ).fillna(0).to_dict("records")
 
 
-    if st.button(
-        "💾 Guardar gasto",
-        type="primary"
-    ):
+    def _marcar_guardando():
+        st.session_state["guardando_gasto"] = True
 
-        if hoja_gastos is None:
+    pulsado_guardar = st.button(
+        "💾 Guardar gasto",
+        type="primary",
+        disabled=st.session_state.get("guardando_gasto", False),
+        on_click=_marcar_guardando
+    )
+
+    # Si una pulsación anterior se quedó a medias, desbloquear el botón
+    if not pulsado_guardar:
+        st.session_state["guardando_gasto"] = False
+
+    # Firma del gasto: evita guardarlo dos veces seguidas (doble pulsación)
+    firma_gasto = (
+        _normalizar(proveedor),
+        num_factura_gasto.strip().lower(),
+        round(total_pagado, 2),
+        fecha_str,
+    )
+
+    ya_registrado = None
+
+    if pulsado_guardar and hoja_gastos is not None and proveedor.strip() and total_pagado > 0:
+
+        if st.session_state.get("ultimo_gasto_firma") == firma_gasto:
+            ya_registrado = ["(este mismo gasto se acaba de guardar)"]
+        else:
+            ya_registrado = gasto_ya_registrado(
+                hoja_gastos,
+                proveedor,
+                num_factura_gasto,
+                total_pagado,
+                fecha_str
+            )
+
+    if pulsado_guardar:
+
+        if ya_registrado is not None:
+
+            st.session_state["guardando_gasto"] = False
+
+            st.info(
+                "ℹ️ Este gasto ya estaba registrado"
+                + (
+                    f" ({ya_registrado[2]}, {ya_registrado[6]} €, "
+                    f"guardado el {ya_registrado[0]})."
+                    if len(ya_registrado) >= 7
+                    else "."
+                )
+                + " No se ha vuelto a guardar."
+            )
+
+        elif hoja_gastos is None:
 
             st.error(
                 "No hay conexión con la hoja de gastos."
@@ -1546,6 +1625,10 @@ else:
                     value_input_option="USER_ENTERED"
                 )
 
+                # Recordar lo guardado para no repetirlo con otra pulsación
+                st.session_state["ultimo_gasto_firma"] = firma_gasto
+                st.session_state["guardando_gasto"] = False
+
 
                 if error_drive:
 
@@ -1624,3 +1707,8 @@ else:
                 st.error(
                     f"❌ Error al guardar el gasto: {e}"
                 )
+
+
+    # Fin del guardado: el botón vuelve a estar disponible
+    if pulsado_guardar:
+        st.session_state["guardando_gasto"] = False
