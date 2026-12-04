@@ -352,7 +352,7 @@ function enviarResumen_() {
   const hoy = Utilities.formatDate(new Date(), zona, 'dd/MM/yyyy');
   const todos = [].concat.apply([], CATEGORIAS.map(c => c.dominios));
   const hilos = GmailApp.search(
-    `newer_than:1d -in:sent -in:chats from:(${todos.join(' OR ')})`, 0, 100
+    `newer_than:1d -in:sent -in:chats -category:promotions -category:social -category:forums from:(${todos.join(' OR ')})`, 0, 100
   );
 
   const grupos = CATEGORIAS.map(c => ({ nombre: c.nombre, alerta: !!c.alerta, dominios: c.dominios, items: [] }));
@@ -451,6 +451,17 @@ function enviarResumen_() {
   const ultimaCopia = props.getProperty('ULTIMA_COPIA');
   if (ultimaCopia) {
     html += `<div style="margin-top:8px;color:#777">💾 Última copia de seguridad: ${ultimaCopia}</div>`;
+  }
+
+  // Telegram (@SilvioMTI_bot): lo recibido en las últimas 24 h
+  try {
+    const tg = resumenTelegram();
+    if (tg) {
+      html += '<h3 style="margin:16px 0 6px">📨 Telegram</h3><ul style="padding-left:18px;margin:0">' +
+        tg.split('\n').slice(1).map(l => '<li>' + esc(l.replace(/^- /, '')) + '</li>').join('') + '</ul>';
+    }
+  } catch (e) {
+    html += '<div style="color:#9b1c1c">Telegram: no se pudo leer (' + esc(e.message) + ')</div>';
   }
 
   html += `<h3 style="margin:16px 0 6px">🧾 Facturas</h3>` +
