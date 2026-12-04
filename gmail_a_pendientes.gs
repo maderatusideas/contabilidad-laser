@@ -32,6 +32,7 @@ const ID_HOJA_CONTABILIDAD = '1JYa4juKbMj5mJcqL-4eWTmXdvHXwrLG63FN8aABSgIo';
 const ID_CARPETA_PRINCIPAL = '1h1HbsWqXxaK7h_S2oFo9GfKHd7vzkv9p'; // Contabilidad Láser
 const MODELO_GEMINI = 'gemini-3.5-flash-lite';
 const ID_HOJA_INSUMOS = '1YjuWESYhlnqDxKEMhZsISpjs33OwioURpYX7Icm6Bc0';
+const CORREO_SILVIO = 'gerentemaderatusideas@gmail.com'; // avisos que resuelve Silvio
 const COPIAS_A_GUARDAR = 8;      // semanas de copias de seguridad que se conservan
 const HORAS_SIN_RECOGIDA = 30;   // si la tarea nocturna no corre en este tiempo, se avisa
 const INSTRUCCIONES_LECTURA = [
@@ -192,6 +193,7 @@ function registrarPendientes() {
   const zona = 'Europe/Madrid';
   const hoy = new Date();
   const archivos = pendientes.getFiles();
+  const duplicados = [];
 
   while (archivos.hasNext()) {
     const archivo = archivos.next();
@@ -220,12 +222,25 @@ function registrarPendientes() {
       if (!(base > 0)) { base = Math.round(total / 1.21 * 100) / 100; iva = Math.round((total - base) * 100) / 100; }
 
       const fechaTxt = isNaN(fecha.getTime()) ? '' : Utilities.formatDate(fecha, zona, 'yyyy-MM-dd');
-      const duplicado = existentes.some(f => {
+      const duplicado = existentes.find(f => {
         const fFecha = f[0] instanceof Date ? Utilities.formatDate(f[0], zona, 'yyyy-MM-dd') : String(f[0]);
         return (numero && String(f[3]).indexOf(numero) !== -1) ||
                (Math.abs(aNumero_(f[6]) - total) < 0.01 && fFecha === fechaTxt);
       });
-      if (duplicado) problemas.push('posible duplicado (ya hay un gasto igual en la hoja)');
+
+      // Ya registrada: se aparta a "Duplicados" y se avisa a Silvio, que lo resuelve
+      if (duplicado) {
+        archivo.moveTo(obtenerCarpeta_('Duplicados', DriveApp.getFolderById(ID_CARPETA_PRINCIPAL)));
+        const fFecha = duplicado[0] instanceof Date ? Utilities.formatDate(duplicado[0], zona, 'yyyy-MM-dd') : String(duplicado[0]);
+        duplicados.push(
+          `- Archivo apartado: ${nombre}\n  ${archivo.getUrl()}\n` +
+          `  Leído: ${proveedor} · fra. ${numero || '(sin n.º)'} · ${total.toFixed(2)} € · ${fechaTxt}\n` +
+          `  Ya en GASTOS: ${duplicado[2]} · ${duplicado[3]} · ${duplicado[6]} € · ${fFecha}\n` +
+          `  Justificante registrado: ${duplicado[7] || '(sin enlace)'}`
+        );
+        anotarAccion_({ tipo: 'duplicado', archivo: nombre, enlace: archivo.getUrl() });
+        continue;
+      }
 
       if (problemas.length) {
         anotarAccion_({ tipo: 'revisar', archivo: nombre, motivo: problemas.join(', '), enlace: archivo.getUrl() });
@@ -259,6 +274,17 @@ function registrarPendientes() {
     } catch (e) {
       anotarAccion_({ tipo: 'revisar', archivo: nombre, motivo: 'no se pudo leer (' + e.message + ')', enlace: archivo.getUrl() });
     }
+  }
+
+  if (duplicados.length) {
+    GmailApp.sendEmail(
+      CORREO_SILVIO,
+      `[Silvio] Factura duplicada (${duplicados.length})`,
+      'Estas facturas ya estaban registradas en GASTOS y se han apartado a ' +
+      'Contabilidad Láser/Duplicados. Silvio: compruébalo, deja una sola ' +
+      'entrada y cuéntaselo a Óscar en una línea.\n\n' + duplicados.join('\n\n'),
+      { name: 'Asistente Madera Tus Ideas' }
+    );
   }
 }
 
@@ -375,6 +401,7 @@ function enviarResumen_() {
   const acciones = JSON.parse(props.getProperty('ACCIONES_PARA_RESUMEN') || '[]');
   const registradas = acciones.filter(a => a.tipo === 'registrada');
   const aRevisar = acciones.filter(a => a.tipo === 'revisar');
+  const apartados = acciones.filter(a => a.tipo === 'duplicado');
   const enlaceA = a => a.enlace ? `<a href="${a.enlace}">${esc(a.archivo)}</a>` : esc(a.archivo);
 
   html += `<h3 style="margin:16px 0 6px">🤖 Acciones del asistente</h3>` +
@@ -387,6 +414,9 @@ function enviarResumen_() {
       ? `<div style="margin-top:6px;color:#b45309"><b>⚠️ Necesitan tu revisión: ${aRevisar.length}</b></div>` +
         '<ul style="padding-left:18px;margin:4px 0">' +
         aRevisar.map(a => `<li>${enlaceA(a)} — ${esc(a.motivo)}</li>`).join('') + '</ul>'
+      : '') +
+    (apartados.length
+      ? `<div style="margin-top:6px;color:#555">♻️ Duplicados apartados (los resuelve Silvio): <b>${apartados.length}</b></div>`
       : '');
 
   // Gastos registrados en la hoja desde el último resumen
