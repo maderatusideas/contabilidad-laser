@@ -676,16 +676,33 @@ def referencia_cm2(categoria, grosor):
     return precios[len(precios) // 2]
 
 
-def preparar_lineas(lineas):
-    """Filas propuestas para insumos, con coste/cm² y aviso de precio."""
+def factor_coste_final(lineas, total):
+    """Multiplicador para pasar el precio sin IVA a coste final puesto en casa
+    (IVA y envío repartidos en proporción). Si no cuadra, solo IVA (1,21)."""
+    suma = sum(
+        a_numero(l.get("cantidad") or 1) * a_numero(l.get("precio_unitario"))
+        for l in lineas or []
+    )
+    total = a_numero(total)
+    if suma > 0 and total > 0:
+        factor = total / suma
+        if 1.0 <= factor <= 2.0:
+            return factor
+    return 1.21
+
+
+def preparar_lineas(lineas, total=0):
+    """Filas propuestas para insumos, con coste FINAL (IVA y envío incluidos),
+    coste/cm² y aviso de precio."""
     filas = []
+    factor = factor_coste_final(lineas, total)
     for l in lineas or []:
         if not l.get("es_insumo"):
             continue
         largo = a_numero(l.get("largo_mm"))
         ancho = a_numero(l.get("ancho_mm"))
         grosor = a_numero(l.get("grosor_mm"))
-        coste = a_numero(l.get("precio_unitario"))
+        coste = round(a_numero(l.get("precio_unitario")) * factor, 2)
         categoria = str(l.get("categoria") or "Otro")
         area = round(largo * ancho / 100, 2) if largo and ancho else 0.0
         cm2 = round(coste / area, 6) if area and coste else 0.0
@@ -704,7 +721,7 @@ def preparar_lineas(lineas):
             "Largo (mm)": largo,
             "Ancho (mm)": ancho,
             "Grosor (mm)": grosor,
-            "Coste unidad (€ sin IVA)": coste,
+            "Coste final unidad (€, IVA y envío incl.)": coste,
             "Coste por cm² (€)": cm2,
             "Aviso": aviso,
         })
@@ -721,10 +738,10 @@ def guardar_insumos(filas, proveedor, num_factura, fecha_txt):
         if not f.get("Añadir"):
             continue
         largo, ancho = f["Largo (mm)"] or 0, f["Ancho (mm)"] or 0
-        coste = f["Coste unidad (€ sin IVA)"] or 0
+        coste = f["Coste final unidad (€, IVA y envío incl.)"] or 0
         area = round(largo * ancho / 100, 2) if largo and ancho else ""
         cm2 = round(coste / area, 6) if area and coste else ""
-        nota = f"Fra. {num_factura or 's/n'} ({fecha_txt}). Base sin IVA. Añadido desde la app."
+        nota = f"Fra. {num_factura or 's/n'} ({fecha_txt}). Coste final con IVA y envío. Añadido desde la app."
         nuevas.append([
             f["Material"], f["Categoría"], proveedor, "",
             largo or "", ancho or "", f["Grosor (mm)"] or "",
@@ -1362,7 +1379,7 @@ else:
 
                 st.session_state["lectura_pendiente"] = pendiente
                 st.session_state["insumos_propuestos"] = preparar_lineas(
-                    datos.get("lineas")
+                    datos.get("lineas"), datos.get("total")
                 )
                 st.session_state["lectura_ok"] = True
                 st.rerun()

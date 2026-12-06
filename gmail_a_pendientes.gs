@@ -45,6 +45,14 @@ const INSTRUCCIONES_LECTURA = [
   '- base_imponible: número, suma de bases imponibles',
   '- iva: número, suma de cuotas de IVA',
   '- total: número, total pagado',
+  '- lineas: lista con cada producto comprado, cada uno con: descripcion (texto corto),',
+  '  cantidad (número), largo_mm, ancho_mm, grosor_mm (medidas en mm si aparecen, 0 si no),',
+  '  precio_unitario (número, precio por unidad SIN IVA), es_insumo (true si es materia prima',
+  '  o consumible de producción: madera, tablero, MDF, contrachapado, metacrilato, LED, cable,',
+  '  electrónica, tinta, limpiador de cabezal, embalaje, cajas, vinilo, cristalería para',
+  '  personalizar; false si es herramienta, mueble, servicio, transporte o corte), categoria',
+  '  (una de "Madera", "Metacrilato", "Componente / LED", "Componente / Electrónica",',
+  '  "Tinta / Consumible UV", "Embalaje", "Cristalería / Menaje", "Otro")',
   'Si hay varios tipos de IVA, suma las bases y las cuotas.',
   'Si un dato no aparece, usa "" o 0. No inventes datos.'
 ].join('\n');
@@ -194,6 +202,7 @@ function registrarPendientes() {
   const hoy = new Date();
   const archivos = pendientes.getFiles();
   const duplicados = [];
+  const insumosPropuestos = [];
 
   while (archivos.hasNext()) {
     const archivo = archivos.next();
@@ -267,6 +276,13 @@ function registrarPendientes() {
       hoja.appendRow(fila);
       existentes.push(fila);
 
+      // ---- Materiales: se proponen en la pestaña 'Propuestos' de insumos ----
+      try {
+        insumosPropuestos.push.apply(insumosPropuestos, proponerInsumos_(d, proveedor, numero, fechaTxt, total));
+      } catch (e) {
+        anotarAccion_({ tipo: 'revisar', archivo: nombre, motivo: 'no se pudieron proponer los insumos (' + e.message + ')', enlace: archivo.getUrl() });
+      }
+
       anotarAccion_({
         tipo: 'registrada', archivo: nombre, enlace: archivo.getUrl(),
         detalle: `${proveedor} · ${concepto} · ${total.toFixed(2).replace('.', ',')} € · fra. ${Utilities.formatDate(fecha, zona, 'dd/MM')}`
@@ -274,6 +290,22 @@ function registrarPendientes() {
     } catch (e) {
       anotarAccion_({ tipo: 'revisar', archivo: nombre, motivo: 'no se pudo leer (' + e.message + ')', enlace: archivo.getUrl() });
     }
+  }
+
+  if (insumosPropuestos.length) {
+    const hojaProp = obtenerHojaPropuestos_();
+    hojaProp.getRange(hojaProp.getLastRow() + 1, 1, insumosPropuestos.length, insumosPropuestos[0].length)
+      .setValues(insumosPropuestos);
+    GmailApp.sendEmail(
+      CORREO_SILVIO,
+      `[Silvio] Insumos propuestos (${insumosPropuestos.length})`,
+      'El script ha registrado facturas con material. Las filas propuestas están en la ' +
+      "pestaña 'Propuestos' de la hoja de insumos (coste final con IVA y envío). " +
+      'Silvio: enséñaselas a Óscar y, con su visto bueno, pásalas a ' +
+      "'Materia Prima e Insumos' y bórralas de 'Propuestos'.\n\n" +
+      insumosPropuestos.map(f => `- ${f[0]} · ${f[2]} · ${f[7]} €/ud · ${f[9]} €/cm²`).join('\n'),
+      { name: 'Asistente Madera Tus Ideas' }
+    );
   }
 
   if (duplicados.length) {
@@ -288,6 +320,39 @@ function registrarPendientes() {
   }
 }
 
+
+
+/** Filas de insumos (columnas A–K) para los materiales de una factura, con coste final. */
+function proponerInsumos_(d, proveedor, numero, fechaTxt, total) {
+  const lineas = Array.isArray(d.lineas) ? d.lineas : [];
+  const suma = lineas.reduce((t, l) => t + (aNumero_(l.cantidad) || 1) * aNumero_(l.precio_unitario), 0);
+  let factor = suma > 0 && total > 0 ? total / suma : 1.21;   // IVA y envío repartidos
+  if (!(factor >= 1 && factor <= 2)) factor = 1.21;
+  return lineas.filter(l => l && l.es_insumo).map(l => {
+    const largo = aNumero_(l.largo_mm), ancho = aNumero_(l.ancho_mm), grosor = aNumero_(l.grosor_mm);
+    const coste = Math.round(aNumero_(l.precio_unitario) * factor * 100) / 100;
+    const area = largo && ancho ? Math.round(largo * ancho) / 100 : '';
+    const cm2 = area && coste ? Math.round(coste / area * 10000) / 10000 : '';
+    return [
+      String(l.descripcion || '').slice(0, 80), String(l.categoria || 'Otro'), proveedor, '',
+      largo || '', ancho || '', grosor || '', coste, area, cm2,
+      `Fra. ${numero || 's/n'} (${fechaTxt}). Coste final con IVA y envío. Propuesto por el script, pendiente de OK.`
+    ];
+  });
+}
+
+/** Pestaña 'Propuestos' de la hoja de insumos (la crea si no existe). */
+function obtenerHojaPropuestos_() {
+  const libro = SpreadsheetApp.openById(ID_HOJA_INSUMOS);
+  let hoja = libro.getSheetByName('Propuestos');
+  if (!hoja) {
+    hoja = libro.insertSheet('Propuestos');
+    hoja.appendRow(['Nombre del Material / Insumo', 'Categoría', 'Proveedor', 'Web / Enlace Proveedor',
+      'Largo (mm)', 'Ancho (mm)', 'Grosor / Alto (mm)', 'Coste Final por Unidad (€)',
+      'Área Total (cm2)', 'Coste por cm2 (€)', 'Observaciones / Notas']);
+  }
+  return hoja;
+}
 
 function leerFacturaGemini_(clave, bytes, tipo) {
   const respuesta = UrlFetchApp.fetch(
