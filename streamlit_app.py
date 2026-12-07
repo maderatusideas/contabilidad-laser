@@ -158,10 +158,9 @@ if cliente:
 
         documento = cliente.open_by_key(id_sheet)
 
-        hojas = documento.worksheets()
-
-        hoja_ingresos = hojas[0]
-        hoja_gastos = hojas[1]
+        # Por nombre, nunca por posición: puede haber más pestañas delante
+        hoja_ingresos = documento.worksheet("INGRESOS")
+        hoja_gastos = documento.worksheet("GASTOS")
 
         st.success(
             f"🟢 Conectado con éxito a: {documento.title}"
