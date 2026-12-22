@@ -92,6 +92,46 @@ if not st.user.is_logged_in:
     st.stop()
 
 
+# ============================================================
+# CUENTAS AUTORIZADAS
+# ============================================================
+# La lista se guarda en los secretos de Streamlit, nunca aquí:
+#   [acceso]
+#   correos = ["uno@gmail.com", "dos@gmail.com"]
+# Si la lista falta o está vacía, no entra nadie.
+
+def cuenta_autorizada(correo, verificado, permitidos):
+    if isinstance(permitidos, str):
+        permitidos = [permitidos]
+
+    lista = {
+        str(c).strip().lower()
+        for c in (permitidos or [])
+        if str(c).strip()
+    }
+
+    return (
+        verificado is True
+        and str(correo or "").strip().lower() in lista
+    )
+
+
+if not cuenta_autorizada(
+    st.user.get("email"),
+    st.user.get("email_verified"),
+    st.secrets.get("acceso", {}).get("correos", [])
+):
+
+    st.error(
+        "⛔ Esta cuenta no tiene acceso a la aplicación."
+    )
+
+    if st.button("Salir y entrar con otra cuenta"):
+        st.logout()
+
+    st.stop()
+
+
 st.success(
     f"👤 Google conectado: {st.user.email}"
 )
