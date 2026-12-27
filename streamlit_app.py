@@ -1518,19 +1518,13 @@ else:
         ).fillna(0).to_dict("records")
 
 
-    def _marcar_guardando():
-        st.session_state["guardando_gasto"] = True
-
+    # No desactivar este botón al pulsarlo: Streamlit descarta la pulsación
+    # de un botón desactivado y el gasto no se guarda. Los duplicados los
+    # evitan la firma y la comprobación en GASTOS de más abajo.
     pulsado_guardar = st.button(
         "💾 Guardar gasto",
-        type="primary",
-        disabled=st.session_state.get("guardando_gasto", False),
-        on_click=_marcar_guardando
+        type="primary"
     )
-
-    # Si una pulsación anterior se quedó a medias, desbloquear el botón
-    if not pulsado_guardar:
-        st.session_state["guardando_gasto"] = False
 
     # Firma del gasto: evita guardarlo dos veces seguidas (doble pulsación)
     firma_gasto = (
@@ -1558,8 +1552,6 @@ else:
     if pulsado_guardar:
 
         if ya_registrado is not None:
-
-            st.session_state["guardando_gasto"] = False
 
             st.info(
                 "ℹ️ Este gasto ya estaba registrado"
@@ -1683,7 +1675,6 @@ else:
 
                 # Recordar lo guardado para no repetirlo con otra pulsación
                 st.session_state["ultimo_gasto_firma"] = firma_gasto
-                st.session_state["guardando_gasto"] = False
 
 
                 if error_drive:
@@ -1763,8 +1754,3 @@ else:
                 st.error(
                     f"❌ Error al guardar el gasto: {e}"
                 )
-
-
-    # Fin del guardado: el botón vuelve a estar disponible
-    if pulsado_guardar:
-        st.session_state["guardando_gasto"] = False
