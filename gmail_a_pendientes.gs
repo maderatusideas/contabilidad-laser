@@ -45,6 +45,9 @@ const INSTRUCCIONES_LECTURA = [
   '- base_imponible: número, suma de bases imponibles',
   '- iva: número, suma de cuotas de IVA',
   '- total: número, total pagado',
+  '- tipo_documento: "factura" (factura o ticket de compra), "abono" (factura rectificativa,',
+  '  reembolso o refund), "plan_pago" (financiación, plazos, Splitit), "captura" (captura de',
+  '  pantalla de una web o app) u "otro" (presupuesto, albarán, certificado, justificante...)',
   '- lineas: lista con cada producto comprado, cada uno con: descripcion (texto corto),',
   '  cantidad (número), largo_mm, ancho_mm, grosor_mm (medidas en mm si aparecen, 0 si no),',
   '  precio_unitario (número, precio por unidad SIN IVA), es_insumo (true si es materia prima',
@@ -185,6 +188,53 @@ function recogerFacturas_() {
 }
 
 
+/** Número de factura comparable: sin signos y con O=0, I=1 (errores típicos al leer una foto). */
+function normNumero_(n) {
+  return String(n || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/O/g, '0').replace(/I/g, '1');
+}
+
+function normProveedor_(p) {
+  return String(p || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Busca si una factura ya está en GASTOS, haya llegado por la vía que haya llegado.
+ * segura:  mismo n.º de factura, o mismo total y fecha cuando alguna no tiene n.º.
+ * posible: mismo total (con céntimos de margen) y proveedor parecido o misma fecha,
+ *          salvo que las dos tengan n.º y sea distinto en otra fecha (p. ej. cuotas mensuales).
+ */
+function buscarRepetida_(existentes, f, zona) {
+  const num = normNumero_(f.numero);
+  const prov = normProveedor_(f.proveedor);
+  let segura = null, posible = null;
+  existentes.forEach(e => {
+    const m = String(e[3]).match(/\(Fra\.\s*([^,)]+)/i);
+    const numE = m ? normNumero_(m[1]) : '';
+    const fechaE = e[0] instanceof Date ? Utilities.formatDate(e[0], zona, 'yyyy-MM-dd') : String(e[0]).slice(0, 10);
+    const totalE = aNumero_(e[6]);
+    const provE = normProveedor_(e[2]);
+    const mismaFecha = !!f.fecha && fechaE === f.fecha;
+    const mismoProv = !!prov && !!provE && (prov.indexOf(provE) !== -1 || provE.indexOf(prov) !== -1);
+    const mismoNum = num.length >= 4 && num === numE;
+    const numDistinto = !!num && !!numE && num !== numE;
+    const dif = Math.abs(totalE - f.total);
+    if ((mismoNum && (mismoProv || dif < 0.01)) || (dif < 0.01 && mismaFecha && !numDistinto)) segura = segura || e;
+    else if (dif <= Math.max(0.011, f.total * 0.0001) &&
+             ((mismoProv && (!numDistinto || mismaFecha)) || (mismaFecha && !numDistinto))) posible = posible || e;
+  });
+  return { segura: segura, posible: segura ? null : posible };
+}
+
+/** Motivo por el que un documento no es una factura de compra, o '' si lo es. */
+function motivoNoFactura_(d) {
+  const t = String(d.tipo_documento || 'factura').toLowerCase();
+  if (t !== 'factura') return 'no es una factura de compra (' + t + ')';
+  const c = (String(d.concepto || '') + ' ' + String(d.proveedor || '')).toLowerCase();
+  if (/plan de pago|pago (fraccionado|aplazado)|splitit|reembolso|refund|presupuesto|albar[aá]n/.test(c)) return 'no parece una factura de compra';
+  return '';
+}
+
+
 /** Lee cada factura de PENDIENTES, la apunta en GASTOS y la archiva en su trimestre. */
 function registrarPendientes() {
   const clave = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
@@ -195,8 +245,9 @@ function registrarPendientes() {
 
   const pendientes = DriveApp.getFolderById(ID_CARPETA_PENDIENTES);
   const hoja = SpreadsheetApp.openById(ID_HOJA_CONTABILIDAD).getSheetByName('GASTOS');
-  const existentes = hoja.getLastRow() > 1
-    ? hoja.getRange(2, 1, hoja.getLastRow() - 1, 8).getValues()
+  // Se lee todo y se quita la fila de títulos esté donde esté (puede moverse al ordenar)
+  const existentes = hoja.getLastRow() > 0
+    ? hoja.getRange(1, 1, hoja.getLastRow(), 8).getValues().filter(f => String(f[0]).trim() !== 'Fecha' && f[2] !== '')
     : [];
   const zona = 'Europe/Madrid';
   const hoy = new Date();
@@ -231,14 +282,19 @@ function registrarPendientes() {
       if (!(base > 0)) { base = Math.round(total / 1.21 * 100) / 100; iva = Math.round((total - base) * 100) / 100; }
 
       const fechaTxt = isNaN(fecha.getTime()) ? '' : Utilities.formatDate(fecha, zona, 'yyyy-MM-dd');
-      const duplicado = existentes.find(f => {
-        const fFecha = f[0] instanceof Date ? Utilities.formatDate(f[0], zona, 'yyyy-MM-dd') : String(f[0]);
-        return (numero && String(f[3]).indexOf(numero) !== -1) ||
-               (Math.abs(aNumero_(f[6]) - total) < 0.01 && fFecha === fechaTxt);
-      });
+      const repetida = buscarRepetida_(existentes, { proveedor: proveedor, numero: numero, total: total, fecha: fechaTxt }, zona);
+      const duplicado = repetida.segura;
+
+      // No es una factura de compra: nunca se apunta sola
+      const noFactura = motivoNoFactura_(d);
+      if (noFactura) problemas.push(noFactura);
+      if (fechaTxt && hoy.getTime() - fecha.getTime() > 200 * 24 * 3600 * 1000) problemas.push('fecha muy antigua (' + fechaTxt + ')');
+      if (repetida.posible) {
+        problemas.push('POSIBLE REPETIDA de ' + repetida.posible[2] + ' · ' + repetida.posible[3] + ' · ' + repetida.posible[6] + ' €');
+      }
 
       // Ya registrada: se aparta a "Duplicados" y se avisa a Silvio, que lo resuelve
-      if (duplicado) {
+      if (duplicado && !noFactura) {
         archivo.moveTo(obtenerCarpeta_('Duplicados', DriveApp.getFolderById(ID_CARPETA_PRINCIPAL)));
         const fFecha = duplicado[0] instanceof Date ? Utilities.formatDate(duplicado[0], zona, 'yyyy-MM-dd') : String(duplicado[0]);
         duplicados.push(

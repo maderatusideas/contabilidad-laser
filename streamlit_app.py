@@ -1,3 +1,5 @@
+import re
+import unicodedata
 import streamlit as st
 from datetime import datetime
 import io
@@ -636,30 +638,48 @@ def _normalizar(texto):
     return " ".join(str(texto or "").lower().replace(".", " ").replace(",", " ").split())
 
 
-def gasto_ya_registrado(hoja, proveedor, num_factura, total, fecha_txt):
-    """Devuelve la fila (lista) si el gasto ya está en GASTOS, o None.
+def _norm_numero(n):
+    """Número de factura comparable: sin signos y con O=0, I=1."""
+    t = re.sub(r"[^A-Z0-9]", "", str(n or "").upper())
+    return t.replace("O", "0").replace("I", "1")
 
-    Mismo proveedor y mismo total y, además, mismo n.º de factura
-    (si se ha indicado) o, si no lo hay, misma fecha.
+
+def _norm_proveedor(p):
+    t = unicodedata.normalize("NFD", str(p or "").lower())
+    return re.sub(r"[^a-z0-9]", "", t)
+
+
+def buscar_repetida(filas, proveedor, num_factura, total, fecha_txt):
+    """(segura, posible): filas de GASTOS que son la misma factura.
+
+    Misma regla que buscarRepetida_ en gmail_a_pendientes.gs: si se cambia
+    una, cambiar la otra.
     """
-    try:
-        filas = hoja.get_all_values()[1:]
-    except Exception:
-        return None
-    prov = _normalizar(proveedor)
-    num = str(num_factura or "").strip().lower()
+    num = _norm_numero(num_factura)
+    prov = _norm_proveedor(proveedor)
+    segura = posible = None
     for fila in filas:
-        fila = (fila + [""] * 8)[:8]
-        if _normalizar(fila[2]) != prov:
+        fila = (list(fila) + [""] * 8)[:8]
+        if str(fila[0]).strip() == "Fecha" or not str(fila[2]).strip():
             continue
-        if abs(num_hoja(fila[6]) - round(total, 2)) > 0.01:
-            continue
-        if num:
-            if f"(fra. {num})" in fila[3].lower():
-                return fila
-        elif fila[0].strip() == fecha_txt:
-            return fila
-    return None
+        m = re.search(r"\(Fra\.\s*([^,)]+)", str(fila[3]), re.I)
+        num_e = _norm_numero(m.group(1)) if m else ""
+        prov_e = _norm_proveedor(fila[2])
+        misma_fecha = bool(fecha_txt) and str(fila[0])[:10] == fecha_txt
+        mismo_prov = bool(prov and prov_e) and (prov in prov_e or prov_e in prov)
+        mismo_num = len(num) >= 4 and num == num_e
+        num_distinto = bool(num and num_e) and num != num_e
+        dif = abs(num_hoja(fila[6]) - total)
+        if (mismo_num and (mismo_prov or dif < 0.01)) or (
+            dif < 0.01 and misma_fecha and not num_distinto
+        ):
+            segura = segura or fila
+        elif dif <= max(0.011, total * 0.0001) and (
+            (mismo_prov and (not num_distinto or misma_fecha))
+            or (misma_fecha and not num_distinto)
+        ):
+            posible = posible or fila
+    return segura, (None if segura else posible)
 
 
 # ============================================================
@@ -1535,14 +1555,19 @@ else:
     )
 
     ya_registrado = None
+    posible_repetida = None
 
     if pulsado_guardar and hoja_gastos is not None and proveedor.strip() and total_pagado > 0:
 
         if st.session_state.get("ultimo_gasto_firma") == firma_gasto:
             ya_registrado = ["(este mismo gasto se acaba de guardar)"]
         else:
-            ya_registrado = gasto_ya_registrado(
-                hoja_gastos,
+            try:
+                filas_gastos = hoja_gastos.get_all_values()
+            except Exception:
+                filas_gastos = []
+            ya_registrado, posible_repetida = buscar_repetida(
+                filas_gastos,
                 proveedor,
                 num_factura_gasto,
                 total_pagado,
@@ -1586,6 +1611,22 @@ else:
 
             st.warning(
                 "Introduce un importe mayor que 0 €."
+            )
+
+        elif (
+            posible_repetida is not None
+            and st.session_state.get("repetida_avisada") != firma_gasto
+        ):
+
+            # Primera pulsación: avisar. Segunda con los mismos datos: guardar.
+            st.session_state["repetida_avisada"] = firma_gasto
+
+            st.warning(
+                "⚠️ Puede que esta factura ya esté apuntada: "
+                f"{posible_repetida[2]} · {posible_repetida[3]} · "
+                f"{posible_repetida[6]} € · {posible_repetida[0]}. "
+                "NO se ha guardado. Si es otra compra distinta, pulsa "
+                "Guardar gasto otra vez."
             )
 
         else:
