@@ -19,6 +19,10 @@
  */
 
 const ID_CARPETA_PENDIENTES = '1t6iW1SF7EEFN3TQIlgPMb41bp3z6exs6';
+// Otras vías de entrada (28/12): el escáner puede mandar al correo o a su carpeta de Drive
+const REMITENTE_ESCANER = 'epsonconnect.com';
+const ID_CARPETA_ESCANER = '16ngbo_xjNIbrMUIQdcrdCZKZhoVz2QKh'; // "Epson Connect"
+const VIAS_DESDE = new Date('2026-12-28T00:00:00+01:00');        // lo anterior ya está tratado
 const ETIQUETA_PROCESADA = 'Facturas/Procesada';
 const ETIQUETA_RECOGER = 'Facturas/Recoger';
 const PALABRAS = '(factura OR facturas OR invoice OR recibo OR ticket OR "justificante de compra")';
@@ -47,7 +51,9 @@ const INSTRUCCIONES_LECTURA = [
   '- total: número, total pagado',
   '- tipo_documento: "factura" (factura o ticket de compra), "abono" (factura rectificativa,',
   '  reembolso o refund), "plan_pago" (financiación, plazos, Splitit), "captura" (captura de',
-  '  pantalla de una web o app) u "otro" (presupuesto, albarán, certificado, justificante...)',
+  '  pantalla de una web o app) u "otro" (presupuesto, albarán, certificado, carta, foto de un',
+  '  producto, diseño o cualquier cosa que no sea una factura o ticket). Si no es una factura,',
+  '  no inventes datos: deja los textos vacíos y los números a 0',
   '- lineas: lista con cada producto comprado, cada uno con: descripcion (texto corto),',
   '  cantidad (número), largo_mm, ancho_mm, grosor_mm (medidas en mm si aparecen, 0 si no),',
   '  precio_unitario (número, precio por unidad SIN IVA), es_insumo (true si es materia prima',
@@ -135,14 +141,27 @@ function recogerFacturas_() {
     `has:attachment -label:${ETIQUETA_PROCESADA.replace('/', '-')} ` +
     `-in:sent -in:chats ` +
     `((${desde ? `after:${desde} ` : ''}${PALABRAS}) ` +
-    `OR label:${ETIQUETA_RECOGER.replace('/', '-')})`;
+    `OR label:${ETIQUETA_RECOGER.replace('/', '-')} OR from:${REMITENTE_ESCANER})`;
 
-  const hilos = GmailApp.search(consulta, 0, 50);
+  // Correos que os enviáis a vosotros mismos (p. ej. una foto desde el móvil): solo si es factura
+  const clave = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  const propios = GmailApp.search(
+    `has:attachment -label:${ETIQUETA_PROCESADA.replace('/', '-')} from:me to:me ` +
+    `after:${Utilities.formatDate(VIAS_DESDE, 'Europe/Madrid', 'yyyy/MM/dd')}`, 0, 20);
+  const idsPropios = propios.map(h => h.getId());
+  const hilos = GmailApp.search(consulta, 0, 50).filter(h => idsPropios.indexOf(h.getId()) === -1).concat(propios);
+  const ultima = Number(PropertiesService.getScriptProperties().getProperty('ULTIMA_RECOGIDA') || 0);
   let guardados = 0;
   const nombresGuardados = [];
 
   hilos.forEach(hilo => {
+    const esPropio = idsPropios.indexOf(hilo.getId()) !== -1;
+    // Conversación ya recogida con un mensaje nuevo: solo se coge lo nuevo, no todo otra vez
+    const etiquetas = hilo.getLabels().map(e => e.getName());
+    const soloNuevos = etiquetas.indexOf(ETIQUETA_PROCESADA) !== -1 && etiquetas.indexOf(ETIQUETA_RECOGER) === -1;
     hilo.getMessages().forEach(mensaje => {
+      if (soloNuevos && mensaje.getDate().getTime() < ultima - 10 * 60000) return;
+      if (esPropio && mensaje.getDate() < VIAS_DESDE) return;
       const fecha = Utilities.formatDate(mensaje.getDate(), 'Europe/Madrid', 'yyyy-MM-dd');
       const remitente = limpiar_(
         mensaje.getFrom().replace(/<.*>/, '').replace(/"/g, '').trim() || 'remitente'
@@ -158,6 +177,8 @@ function recogerFacturas_() {
         if (!tipo) return;
         if (tipo !== 'application/pdf' && adjunto.getSize() < TAMANO_MINIMO_IMAGEN) return;
 
+        if (esPropio && !pareceFactura_(clave, adjunto.getBytes(), tipo)) return;
+
         const nombre = `${fecha} ${remitente} - ${adjunto.getName()}`;
         carpeta.createFile(adjunto.copyBlob()).setName(nombre);
         nombresGuardados.push(nombre);
@@ -168,6 +189,15 @@ function recogerFacturas_() {
     hilo.addLabel(procesada);
     hilo.removeLabel(recoger);
   });
+
+  // Las carpetas de Drive a las que llegan el escáner y Telegram
+  try {
+    const deCarpetas = recogerCarpetas_(carpeta, clave);
+    nombresGuardados.push.apply(nombresGuardados, deCarpetas);
+    guardados += deCarpetas.length;
+  } catch (e) {
+    avisarFallo_('Recogida de las carpetas del escáner y Telegram', e);
+  }
 
   // Se acumulan para el próximo resumen
   const props = PropertiesService.getScriptProperties();
@@ -187,6 +217,55 @@ function recogerFacturas_() {
   }
 }
 
+
+/**
+ * Pasa a PENDIENTES lo que llega a otras carpetas de Drive.
+ * Escáner: todo. Telegram: solo lo que parece una factura (allí llegan también fotos y diseños).
+ */
+function recogerCarpetas_(pendientes, clave) {
+  const nombres = [];
+  const props = PropertiesService.getScriptProperties();
+  const zona = 'Europe/Madrid';
+  const nuevos = (idCarpeta, desde) => {
+    const lista = [];
+    const it = DriveApp.getFolderById(idCarpeta).getFiles();
+    while (it.hasNext()) {
+      const f = it.next();
+      if (f.getDateCreated().getTime() > desde && TIPOS_VALIDOS.indexOf(f.getMimeType()) !== -1) lista.push(f);
+    }
+    return lista.sort((a, b) => a.getDateCreated() - b.getDateCreated());
+  };
+  const pasar = (f, via) => {
+    const nombre = `${Utilities.formatDate(f.getDateCreated(), zona, 'yyyy-MM-dd')} ${via} - ${f.getName()}`;
+    f.moveTo(pendientes); // conserva el mismo enlace
+    f.setName(nombre);
+    nombres.push(nombre);
+  };
+
+  nuevos(ID_CARPETA_ESCANER, VIAS_DESDE.getTime()).forEach(f => pasar(f, 'Escáner'));
+
+  const idTelegram = props.getProperty('TELEGRAM_FOLDER');
+  if (idTelegram) {
+    const desde = Number(props.getProperty('TELEGRAM_FACTURAS_HASTA') || VIAS_DESDE.getTime());
+    nuevos(idTelegram, desde).slice(0, 30).forEach(f => {
+      const creado = f.getDateCreated().getTime();
+      if (pareceFactura_(clave, f.getBlob().getBytes(), f.getMimeType())) pasar(f, 'Telegram');
+      props.setProperty('TELEGRAM_FACTURAS_HASTA', String(creado));
+    });
+  }
+  return nombres;
+}
+
+/** true si el documento es (o puede ser) una factura. Ante la duda o si no se puede leer, true: se revisa. */
+function pareceFactura_(clave, bytes, tipo) {
+  try {
+    const d = leerFacturaGemini_(clave, bytes, tipo);
+    const t = String(d.tipo_documento || 'factura').toLowerCase();
+    return t === 'factura' || t === 'abono' || t === 'plan_pago' || (!!String(d.numero_factura || '').trim() && aNumero_(d.total) > 0);
+  } catch (e) {
+    return true;
+  }
+}
 
 /** Número de factura comparable: sin signos y con O=0, I=1 (errores típicos al leer una foto). */
 function normNumero_(n) {
@@ -229,6 +308,7 @@ function buscarRepetida_(existentes, f, zona) {
 function motivoNoFactura_(d) {
   const t = String(d.tipo_documento || 'factura').toLowerCase();
   if (t !== 'factura') return 'no es una factura de compra (' + t + ')';
+  if (/maderatusideas|patriciagarcia/.test(normProveedor_(d.proveedor))) return 'es una factura nuestra, de venta';
   const c = (String(d.concepto || '') + ' ' + String(d.proveedor || '')).toLowerCase();
   if (/plan de pago|pago (fraccionado|aplazado)|splitit|reembolso|refund|presupuesto|albar[aá]n/.test(c)) return 'no parece una factura de compra';
   return '';
@@ -253,6 +333,7 @@ function registrarPendientes() {
   const hoy = new Date();
   const archivos = pendientes.getFiles();
   const duplicados = [];
+  const porRevisar = [];
   const insumosPropuestos = [];
 
   while (archivos.hasNext()) {
@@ -309,6 +390,7 @@ function registrarPendientes() {
 
       if (problemas.length) {
         anotarAccion_({ tipo: 'revisar', archivo: nombre, motivo: problemas.join(', '), enlace: archivo.getUrl() });
+        porRevisar.push({ id: archivo.getId(), nombre: nombre, motivo: problemas.join(', '), enlace: archivo.getUrl() });
         continue;
       }
 
@@ -345,8 +427,11 @@ function registrarPendientes() {
       });
     } catch (e) {
       anotarAccion_({ tipo: 'revisar', archivo: nombre, motivo: 'no se pudo leer (' + e.message + ')', enlace: archivo.getUrl() });
+      porRevisar.push({ id: archivo.getId(), nombre: nombre, motivo: 'no se pudo leer (' + e.message + ')', enlace: archivo.getUrl() });
     }
   }
+
+  avisarPorRevisar_(porRevisar);
 
   if (insumosPropuestos.length) {
     const hojaProp = obtenerHojaPropuestos_();
@@ -376,6 +461,26 @@ function registrarPendientes() {
   }
 }
 
+
+
+/** Correo a Silvio con lo que se queda en PENDIENTES, una sola vez por archivo. */
+function avisarPorRevisar_(porRevisar) {
+  const props = PropertiesService.getScriptProperties();
+  const avisados = JSON.parse(props.getProperty('REVISAR_AVISADOS') || '[]');
+  const nuevos = porRevisar.filter(a => avisados.indexOf(a.id) === -1);
+  if (nuevos.length) {
+    GmailApp.sendEmail(
+      CORREO_SILVIO,
+      `[Silvio] Facturas por revisar (${nuevos.length})`,
+      'Estos archivos siguen en FACTURAS PENDIENTES y NO se han apuntado en GASTOS. ' +
+      'Silvio: abre cada uno, resuélvelo y consulta a Óscar solo si hay duda.\n\n' +
+      nuevos.map(a => `- ${a.nombre}\n  Motivo: ${a.motivo}\n  ${a.enlace}`).join('\n\n'),
+      { name: 'Asistente Madera Tus Ideas' }
+    );
+  }
+  // Solo se recuerdan los que siguen en la carpeta
+  props.setProperty('REVISAR_AVISADOS', JSON.stringify(porRevisar.map(a => a.id).slice(-200)));
+}
 
 
 /** Filas de insumos (columnas A–K) para los materiales de una factura, con coste final. */
@@ -411,7 +516,7 @@ function obtenerHojaPropuestos_() {
 }
 
 function leerFacturaGemini_(clave, bytes, tipo) {
-  const respuesta = UrlFetchApp.fetch(
+  const pedir = () => UrlFetchApp.fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${MODELO_GEMINI}:generateContent`,
     {
       method: 'post',
@@ -427,6 +532,11 @@ function leerFacturaGemini_(clave, bytes, tipo) {
       })
     }
   );
+  let respuesta = pedir();
+  for (let i = 1; i <= 2 && (respuesta.getResponseCode() === 429 || respuesta.getResponseCode() >= 500); i++) {
+    Utilities.sleep(i * 5000); // saturado: se reintenta
+    respuesta = pedir();
+  }
   if (respuesta.getResponseCode() !== 200) {
     throw new Error('Gemini respondió ' + respuesta.getResponseCode());
   }
