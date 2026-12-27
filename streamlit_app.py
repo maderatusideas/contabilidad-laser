@@ -555,6 +555,10 @@ y devuelve SOLO un JSON con estas claves:
 - base_imponible: número, suma de bases imponibles
 - iva: número, suma de cuotas de IVA
 - total: número, total pagado
+- dudas: lista de textos con CADA dato importante (proveedor, número, fecha,
+  base, IVA o total) que esté borroso, cortado, sea ambiguo o hayas tenido que
+  suponer. Ante la mínima duda, dilo. Lista vacía solo si todo se lee con
+  total claridad
 - lineas: lista con cada producto comprado, cada uno con:
   - descripcion: nombre del producto tal cual (texto corto)
   - cantidad: número de unidades
@@ -1433,8 +1437,29 @@ else:
                     )
                     if fecha_leida <= ahora.date():
                         pendiente["fecha_factura"] = fecha_leida
+                        fecha_dudosa = False
+                    else:
+                        fecha_dudosa = True
                 except ValueError:
-                    pass
+                    fecha_dudosa = True
+
+                # Todo lo que no esté claro se enseña antes de guardar
+                dudas = datos.get("dudas") or []
+                dudas = [str(d) for d in (dudas if isinstance(dudas, list) else [dudas])]
+                if fecha_dudosa:
+                    dudas.append("la fecha no se ha podido leer: ponla a mano")
+                for campo, nombre in (
+                    ("g_proveedor", "proveedor"),
+                    ("g_num_factura", "número de factura"),
+                    ("g_total", "total"),
+                ):
+                    if not pendiente[campo]:
+                        dudas.append(f"no aparece el {nombre}")
+                if pendiente["g_base"] and abs(
+                    pendiente["g_base"] + pendiente["g_iva"] - pendiente["g_total"]
+                ) > 0.05:
+                    dudas.append("la base más el IVA no cuadra con el total")
+                st.session_state["dudas_lectura"] = dudas
 
                 st.session_state["lectura_pendiente"] = pendiente
                 st.session_state["insumos_propuestos"] = preparar_lineas(
@@ -1456,6 +1481,12 @@ else:
         st.success(
             "✅ Factura leída. REVISA los datos antes de guardar."
         )
+
+        if st.session_state.get("dudas_lectura"):
+            st.warning(
+                "⚠️ Datos que no se leen claros, compruébalos en el papel:\n\n"
+                + "\n".join(f"- {d}" for d in st.session_state["dudas_lectura"])
+            )
 
 
     st.markdown("#### 🧾 Datos de la factura")
@@ -1556,6 +1587,7 @@ else:
 
     ya_registrado = None
     posible_repetida = None
+    sin_comprobar = False
 
     if pulsado_guardar and hoja_gastos is not None and proveedor.strip() and total_pagado > 0:
 
@@ -1566,6 +1598,7 @@ else:
                 filas_gastos = hoja_gastos.get_all_values()
             except Exception:
                 filas_gastos = []
+                sin_comprobar = True
             ya_registrado, posible_repetida = buscar_repetida(
                 filas_gastos,
                 proveedor,
@@ -1593,6 +1626,13 @@ else:
 
             st.error(
                 "No hay conexión con la hoja de gastos."
+            )
+
+        elif sin_comprobar:
+
+            st.error(
+                "No he podido comprobar si esta factura ya está apuntada. "
+                "NO se ha guardado: vuelve a pulsar Guardar gasto en un momento."
             )
 
         elif not proveedor.strip():
